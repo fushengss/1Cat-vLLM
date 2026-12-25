@@ -545,8 +545,7 @@ impl StepBudgetController {
                 let elapsed = now.saturating_duration_since(started_at);
                 if active_decoders > 0
                     && (chunks >= cfg.max_burst_chunks
-                        || (chunks >= cfg.min_chunks_before_time_yield
-                            && elapsed >= cfg.max_burst_time))
+                        || (chunks >= 1 && elapsed >= cfg.max_burst_time))
                 {
                     self.burst_phase = BurstPhase::DecodeYield {
                         rounds_done: 0,
@@ -618,8 +617,8 @@ impl StepBudgetController {
         } else {
             0
         };
-        let hit_hard_quantum = chunks >= cfg.max_burst_chunks
-            || (chunks >= cfg.min_chunks_before_time_yield && elapsed >= cfg.max_burst_time);
+        let hit_hard_quantum =
+            chunks >= cfg.max_burst_chunks || (chunks >= 1 && elapsed >= cfg.max_burst_time);
         let hit_zero_bubble_yield = produces_output
             && (chunks >= cfg.opportunistic_yield_chunks
                 || (chunks >= cfg.min_chunks_before_time_yield
@@ -675,6 +674,38 @@ impl StepBudgetController {
         let tile = self.budget_cfg.pp1_tile_granularity.max(1);
         let tiled = (predicted / tile).max(2) * tile;
         configured.min(tiled)
+    }
+
+    /// Context-aware mixed prefill step budget:
+    /// - Single-node (`PP=1`) or pure prefill (`!mixed`): identical to [`Self::prefill_budget`].
+    /// - Multi-node (`PP>1`) with active decoding streams (`mixed == true`): once any prefilling
+    ///   sequence exceeds 128K KV tokens (`>= 131_072`), MLA + Lightning Indexer attention over
+    ///   cached KV dominates per-chunk runtime (~2.5-3.0s at 4096 tokens on 500K KV). Capping
+    ///   mixed chunks at `2048` preserves full SM70 Tensor Core occupancy and `>= 2048`-token
+    ///   PP4 cross-chunk pipelining while halving worst-case decode ITL spikes.
+    pub(super) fn prefill_budget_for_running(
+        &self,
+        configured: usize,
+        mixed: bool,
+        running: &[ActiveSequence],
+    ) -> usize {
+        const PP_MIXED_LONG_CTX_THRESHOLD: usize = 131_072;
+        const PP_MIXED_LONG_CTX_CHUNK_CAP: usize = 2_048;
+        if self.pp_stages > 1 && mixed {
+            let max_prefill_kv = running
+                .iter()
+                .filter(|s| s.is_prefilling())
+                .map(|s| s.kv_len.max(s.prompt_processed))
+                .max()
+                .unwrap_or(0);
+            if max_prefill_kv >= PP_MIXED_LONG_CTX_THRESHOLD
+                && configured > PP_MIXED_LONG_CTX_CHUNK_CAP
+            {
+                return PP_MIXED_LONG_CTX_CHUNK_CAP;
+            }
+            return configured;
+        }
+        self.prefill_budget(configured, mixed)
     }
 }
 

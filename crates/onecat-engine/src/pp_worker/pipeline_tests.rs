@@ -781,4 +781,16 @@ fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_
             );
         }
     }
+    // Every PP=4 concurrency C=4..=32 across base/promoted/demoted widths also hits exact shape!
+    for c in [4usize, 8, 12, 16, 20, 24, 32] {
+        let vb = c / 4;
+        let base_d = resolve_dspark_draft_width(c, true);
+        for d in [base_d.saturating_sub(1).max(1), base_d] {
+            assert!(
+                shapes.contains(&(vb, d + 1)),
+                "missing exact PP4 graph shape (vb={vb}, vk={}) for C={c}",
+                d + 1
+            );
+        }
+    }
 }

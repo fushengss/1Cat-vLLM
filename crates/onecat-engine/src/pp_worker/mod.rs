@@ -317,6 +317,49 @@ pub fn run_pp_worker_with_scheduler_config(
     Ok(())
 }
 
+/// Guard that disarms a cancellable teardown watchdog on drop.
+pub(super) struct TeardownWatchdogGuard {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for TeardownWatchdogGuard {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+/// Arms a cancellable teardown watchdog: if the returned guard is still live after
+/// `timeout_secs`, forces process exit via `exit_without_handlers(exit_code)` so stuck
+/// CUDA/NCCL driver teardown can never turn Stage 0 into a permanent VRAM-holding zombie.
+pub(super) fn arm_teardown_watchdog(
+    pp_stage: usize,
+    timeout_secs: u64,
+    exit_code: i32,
+) -> TeardownWatchdogGuard {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_c = Arc::clone(&cancelled);
+    let _ = std::thread::Builder::new()
+        .name(format!("onecat-pp{pp_stage}-exit-wd"))
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+            while Instant::now() < deadline {
+                if cancelled_c.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if cancelled_c.load(Ordering::Acquire) {
+                return;
+            }
+            error!(
+                pp_stage,
+                timeout_secs, "PP stage teardown timed out; forcing process exit to release VRAM"
+            );
+            onecat_ops::host::exit_without_handlers(exit_code);
+        });
+    TeardownWatchdogGuard { cancelled }
+}
+
 /// Ends the process with `exit_code` if it is still alive `timeout_secs` from now.
 fn spawn_teardown_watchdog(pp_stage: usize, timeout_secs: u64, exit_code: i32) {
     let _ = std::thread::Builder::new()
@@ -409,5 +452,7 @@ fn host_mem_total_gib() -> u64 {
     0
 }
 
+#[cfg(test)]
+mod coordinator_tests;
 #[cfg(test)]
 mod exit_watchdog_tests;

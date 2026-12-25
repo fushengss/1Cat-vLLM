@@ -34,7 +34,8 @@ pub(crate) use crate::chat_templates_builtin::{
     validate_tool_result_references, validate_tool_result_references_with_mode,
 };
 use crate::chat_templates_deepseek::{
-    is_deepseek_v41_ident, render_deepseek_v32_chat, render_deepseek_v41_chat,
+    can_fastpath_deepseek_v41_opts, is_deepseek_v41_ident, is_official_deepseek_v41_jinja,
+    render_deepseek_v32_chat, render_deepseek_v41_chat,
 };
 
 /// Built-in fallback template families when `tokenizer_config.json` is missing
@@ -198,6 +199,7 @@ pub struct ChatTemplateRenderer {
     hf_template: Option<Environment<'static>>,
     hf_has_think_tag: bool,
     hf_uses_tool_call_id: bool,
+    hf_is_deepseek_v41_dsml: bool,
     fallback_family: TemplateFamily,
     bos_token: String,
     eos_token: String,
@@ -256,6 +258,10 @@ impl ChatTemplateRenderer {
         let hf_uses_tool_call_id = hf_template
             .as_deref()
             .is_some_and(|t| t.contains("tool_call_id"));
+        let hf_is_deepseek_v41_dsml = fallback_family == TemplateFamily::DeepSeekV41
+            && hf_template
+                .as_deref()
+                .is_some_and(is_official_deepseek_v41_jinja);
         let hf_template = hf_template.filter(|s| !s.trim().is_empty()).and_then(|tpl| {
             match compile_hf(tpl) {
                 Ok(compiled) => Some(compiled),
@@ -275,6 +281,7 @@ impl ChatTemplateRenderer {
             hf_template,
             hf_has_think_tag,
             hf_uses_tool_call_id,
+            hf_is_deepseek_v41_dsml,
             fallback_family,
             bos_token,
             eos_token,
@@ -303,6 +310,23 @@ impl ChatTemplateRenderer {
                 }
             })
             .sum();
+        // Native O(N) fast-path for DeepSeek-V4.1: avoids both `serde_json::to_value(messages)`
+        // deep-cloning 500K-token histories and `minijinja` O(N^2..N^3) lazy `MergeSeq` trees
+        // in the official HF `chat_template.jinja`.
+        if self.fallback_family == TemplateFamily::DeepSeekV41
+            && (self.hf_template.is_none()
+                || (self.hf_is_deepseek_v41_dsml && can_fastpath_deepseek_v41_opts(opts)))
+        {
+            let (text, order) = render_deepseek_v41_chat(messages, opts);
+            let implicit_thinking = detect_implicit_thinking(&text);
+            return RenderedPrompt {
+                text,
+                implicit_thinking,
+                image_count,
+                message_order: Some(order),
+            };
+        }
+
         let plan = plan_positional_tool_alignment(messages);
         let is_reordered = plan.is_reordered();
         let needs_adjust = is_reordered || !plan.content_overrides.is_empty();

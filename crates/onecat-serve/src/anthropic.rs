@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use onecat_engine::request::TokenMaskProvider;
-use onecat_engine::{FinishReason, GenerationHandle};
+use onecat_engine::{FinishReason, GenerationHandle, VisionImageInput};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -28,7 +28,8 @@ use crate::grammar::{
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai::openai_prompt::{
-    ReasoningParse, finish_reason_error_spec, resolve_reasoning_parse, validate_kv_capacity,
+    ReasoningParse, encode_text_prompt_async, finish_reason_error_spec, resolve_reasoning_parse,
+    run_prompt_cpu_blocking, validate_kv_capacity,
 };
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
@@ -218,6 +219,75 @@ pub(crate) fn prepare_anthropic_prompt(
     })
 }
 
+pub(crate) type EncodedAnthropicTuple =
+    (Vec<i32>, Vec<VisionImageInput>, Option<Vec<[i32; 3]>>, i32);
+
+/// Fuses Anthropic prompt preparation, grammar compilation, and non-media BPE tokenization onto
+/// `spawn_blocking` for multi-turn, tool-enabled, or `>= 2 KiB` prompts (shared by `/v1/messages`
+/// and `/v1/messages/count_tokens`).
+pub(crate) async fn prepare_and_encode_anthropic_async(
+    state: &ServeState,
+    span: &ActiveRequestSpan,
+    input: AnthropicPromptInput,
+) -> Result<(PreparedAnthropicPrompt, EncodedAnthropicTuple), String> {
+    let offload = input.messages.len() > 4
+        || input.tools.as_ref().is_some_and(|t| !t.is_empty())
+        || input.output_config.is_some();
+    let (prepared, pre_encoded) = if offload {
+        let renderer = Arc::clone(&state.chat_renderer);
+        let engine = Arc::clone(&state.engine);
+        let pf = state.parser_family;
+        run_prompt_cpu_blocking(move || {
+            let p = prepare_anthropic_prompt(&renderer, pf, input)?;
+            if vision_input::has_media(&p.tmpl_msgs) {
+                Ok((p, None))
+            } else {
+                let t_tok = Instant::now();
+                let toks = engine.encode(&p.rendered.text).map_err(|e| e.to_string())?;
+                Ok((p, Some((toks, t_tok.elapsed()))))
+            }
+        })
+        .await?
+    } else {
+        (
+            prepare_anthropic_prompt(&state.chat_renderer, state.parser_family, input)?,
+            None,
+        )
+    };
+    if let Some((toks, elapsed)) = pre_encoded {
+        span.record_tokenize(elapsed);
+        return Ok((prepared, (toks, Vec::new(), None, 0)));
+    }
+    if vision_input::has_media(&prepared.tmpl_msgs) {
+        let t_media = Instant::now();
+        let media_parts = vision_input::collect_message_media_ordered(
+            &prepared.tmpl_msgs,
+            prepared.rendered.message_order.as_deref(),
+        );
+        let p = vision_input::prepare_media_prompt_async(
+            state,
+            &media_parts,
+            &prepared.rendered.text,
+            prepared.request_bounds,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        span.record_vision_decode(t_media.elapsed());
+        Ok((
+            prepared,
+            (
+                p.prompt_tokens,
+                p.vision_images,
+                (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
+                p.mrope_position_delta,
+            ),
+        ))
+    } else {
+        let toks = encode_text_prompt_async(&state.engine, span, &prepared.rendered.text).await?;
+        Ok((prepared, (toks, Vec::new(), None, 0)))
+    }
+}
+
 pub async fn anthropic_messages_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
@@ -257,36 +327,34 @@ pub async fn anthropic_messages_handler(
         .as_ref()
         .and_then(|c| c.effort.as_deref())
         .is_some();
-    let prepared = match prepare_anthropic_prompt(
-        &state.chat_renderer,
-        state.parser_family,
-        AnthropicPromptInput {
-            messages: req.messages,
-            system: req.system,
-            tools: req.tools,
-            tool_choice: req.tool_choice,
-            parallel_tool_calls: req.parallel_tool_calls,
-            thinking: req.thinking,
-            output_config: req.output_config,
-            chat_template_kwargs: crate::openai::openai_prompt::merge_chat_template_kwargs(
-                state.ops.config.default_chat_template_kwargs.as_ref(),
-                req.chat_template_kwargs,
-                has_thinking,
-                has_effort,
-            ),
-            min_pixels: req.min_pixels,
-            max_pixels: req.max_pixels,
-        },
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            guard.finish_err();
-            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+    let anth_input = AnthropicPromptInput {
+        messages: req.messages,
+        system: req.system,
+        tools: req.tools,
+        tool_choice: req.tool_choice,
+        parallel_tool_calls: req.parallel_tool_calls,
+        thinking: req.thinking,
+        output_config: req.output_config,
+        chat_template_kwargs: crate::openai::openai_prompt::merge_chat_template_kwargs(
+            state.ops.config.default_chat_template_kwargs.as_ref(),
+            req.chat_template_kwargs,
+            has_thinking,
+            has_effort,
+        ),
+        min_pixels: req.min_pixels,
+        max_pixels: req.max_pixels,
     };
+    let (prepared, (prompt_tokens, vision_images, mrope_positions, mrope_position_delta)) =
+        match prepare_and_encode_anthropic_async(&state, &span, anth_input).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                guard.finish_err();
+                return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
+            }
+        };
     let PreparedAnthropicPrompt {
-        tmpl_msgs,
-        rendered,
+        tmpl_msgs: _,
+        rendered: _,
         constraint,
         tool_constraint,
         openai_tools,
@@ -296,59 +364,9 @@ pub async fn anthropic_messages_handler(
         parse_tools,
         parse_reasoning,
         implicit_thinking,
-        request_bounds,
+        request_bounds: _,
     } = prepared;
     let tools_slice = openai_tools.as_deref();
-    let (prompt_tokens, vision_images, mrope_positions, mrope_position_delta) =
-        if vision_input::has_media(&tmpl_msgs) {
-            let t_media = Instant::now();
-            let media_parts = vision_input::collect_message_media_ordered(
-                &tmpl_msgs,
-                rendered.message_order.as_deref(),
-            );
-            match vision_input::prepare_media_prompt_async(
-                &state,
-                &media_parts,
-                &rendered.text,
-                request_bounds,
-            )
-            .await
-            {
-                Ok(p) => {
-                    span.record_vision_decode(t_media.elapsed());
-                    (
-                        p.prompt_tokens,
-                        p.vision_images,
-                        (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
-                        p.mrope_position_delta,
-                    )
-                }
-                Err(e) => {
-                    guard.finish_err();
-                    return anthropic_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        e.to_string(),
-                    );
-                }
-            }
-        } else {
-            let t_tok = Instant::now();
-            match state.engine.encode(&rendered.text) {
-                Ok(toks) => {
-                    span.record_tokenize(t_tok.elapsed());
-                    (toks, Vec::new(), None, 0)
-                }
-                Err(e) => {
-                    guard.finish_err();
-                    return anthropic_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        e.to_string(),
-                    );
-                }
-            }
-        };
     let prompt_len = prompt_tokens.len();
     span.record_tokens(prompt_len, 0);
     state.metrics.observe_prompt_prefix(&prompt_tokens);

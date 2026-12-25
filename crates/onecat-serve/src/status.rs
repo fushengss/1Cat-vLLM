@@ -17,11 +17,12 @@ use tracing::warn;
 use crate::ServeState;
 use crate::anthropic::{
     AnthropicMessage, AnthropicOutputConfig, AnthropicPromptInput, AnthropicSystem,
-    AnthropicThinkingConfig, AnthropicTool, AnthropicToolChoice, prepare_anthropic_prompt,
+    AnthropicThinkingConfig, AnthropicTool, AnthropicToolChoice,
+    prepare_and_encode_anthropic_async,
 };
 use crate::grammar::{StructuredConstraint, validate_json_response};
 use crate::metrics::ServeMetrics;
-use crate::vision_input;
+use crate::otel::ActiveRequestSpan;
 
 /// Structured context-length validation failure returned before engine admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,50 +602,18 @@ pub async fn anthropic_count_tokens_handler(
             .and_then(|c| c.effort.as_deref())
             .is_some(),
     );
-    let prepared = match prepare_anthropic_prompt(&state.chat_renderer, state.parser_family, input)
-    {
-        Ok(p) => p,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "type": "error",
-                    "error": { "type": "invalid_request_error", "message": err }
-                })),
-            )
-                .into_response();
-        }
-    };
-    let count_res = if vision_input::has_media(&prepared.tmpl_msgs) {
-        let media_parts = vision_input::collect_message_media_ordered(
-            &prepared.tmpl_msgs,
-            prepared.rendered.message_order.as_deref(),
-        );
-        vision_input::prepare_media_prompt_async(
-            &state,
-            &media_parts,
-            &prepared.rendered.text,
-            prepared.request_bounds,
-        )
-        .await
-        .map(|p| p.prompt_tokens.len())
-    } else {
-        state
-            .engine
-            .encode(&prepared.rendered.text)
-            .map(|toks| toks.len())
-    };
-    match count_res {
-        Ok(input_tokens) => (
+    let span = ActiveRequestSpan::disabled();
+    match prepare_and_encode_anthropic_async(&state, &span, input).await {
+        Ok((_, (prompt_tokens, _, _, _))) => (
             StatusCode::OK,
-            Json(json!({ "input_tokens": input_tokens })),
+            Json(json!({ "input_tokens": prompt_tokens.len() })),
         )
             .into_response(),
-        Err(e) => (
+        Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "type": "error",
-                "error": { "type": "invalid_request_error", "message": e.to_string() }
+                "error": { "type": "invalid_request_error", "message": err }
             })),
         )
             .into_response(),

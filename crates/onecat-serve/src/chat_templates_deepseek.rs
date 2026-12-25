@@ -86,6 +86,29 @@ pub(crate) fn is_deepseek_v41_ident(lower: &str) -> bool {
         || (lower.contains("deepseek") && (lower.contains("v4.1") || lower.contains("v41")))
 }
 
+/// Detects the official DeepSeek-V4.1 DSML HuggingFace `chat_template.jinja` (which uses
+/// `mns.list = mns.list + ...` / `sns.list = sns.list + ...` lazy sequence concatenation that
+/// degrades to O(N^2..N^3) in `minijinja` on multi-hundred-turn agent histories).
+pub(crate) fn is_official_deepseek_v41_jinja(tpl: &str) -> bool {
+    tpl.contains("<｜begin▁of▁sentence｜>")
+        && tpl.contains("｜DSML｜")
+        && tpl.contains("<tool_result>")
+}
+
+/// Returns `true` when `opts.extra_kwargs` uses only standard DeepSeek-V4.1 template controls
+/// handled natively by [`render_deepseek_v41_chat`].
+pub(crate) fn can_fastpath_deepseek_v41_opts(opts: &RenderOptions<'_>) -> bool {
+    let Some(extra) = opts.extra_kwargs else {
+        return true;
+    };
+    extra.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "thinking_mode" | "thinking" | "enable_thinking" | "reasoning_effort" | "drop_thinking"
+        )
+    })
+}
+
 fn resolve_deepseek_thinking(opts: &RenderOptions<'_>) -> (bool, u8, bool) {
     let extra = opts.extra_kwargs;
     let thinking_mode = extra
@@ -352,7 +375,16 @@ fn render_deepseek_chat(
         }
     }
 
-    let mut out = String::with_capacity(256 + messages.len() * 64);
+    let est_bytes: usize = messages
+        .iter()
+        .map(|m| {
+            m.content.len()
+                + m.reasoning_content.as_ref().map_or(0, String::len)
+                + m.tool_calls.as_ref().map_or(0, |tcs| tcs.len() * 128)
+                + 48
+        })
+        .sum();
+    let mut out = String::with_capacity(256 + est_bytes);
     out.push_str("<｜begin▁of▁sentence｜>");
 
     if has_system_header {

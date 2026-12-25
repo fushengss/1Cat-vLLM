@@ -158,6 +158,9 @@ pub(super) fn execute_pp_rank_step(
     //    On eager steps (`use_graph_key.is_none()`), `prepare_step` issues pageable metadata H2D;
     //    drain any prior async GPU compute first so pageable copies never race with in-flight
     //    TP4 P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
+    if use_graph_key.is_none() && world_size > 1 {
+        tp_barrier.wait();
+    }
     if had_async_pending && use_graph_key.is_none() {
         stream_sync(stream)?;
     }

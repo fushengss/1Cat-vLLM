@@ -3,8 +3,10 @@
 // 1Cat-vLLM 2.0.0 — Stage 0 Pipeline-Parallel Coordinator Client & Cluster Handshake.
 
 use std::collections::VecDeque;
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -13,7 +15,7 @@ use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use tracing::info;
+use tracing::{error, info, warn};
 
 use crate::engine::StartupBreakdown;
 
@@ -57,9 +59,103 @@ pub(crate) struct PpClusterGeometry {
     pub(crate) pd_transport: Option<Arc<PdClusterTransport>>,
 }
 
+/// Monitors intermediate PP stage TCP control sockets (`1..PP-2`), which never send frames
+/// back to Stage 0 after `TAG_CLUSTER_READY`. When any intermediate stage crashes or closes
+/// its socket, immediately shuts down the cloned final-stage socket so Stage 0 wakes from any
+/// blocked `read_frame(last_sock)` in milliseconds instead of waiting for the 300s read timeout.
+pub(super) struct PeerDisconnectWatcher {
+    shutting_down: Arc<AtomicBool>,
+    failed_stage: Arc<AtomicUsize>,
+}
+
+impl PeerDisconnectWatcher {
+    pub(super) fn start(peer_streams: &[TcpStream]) -> Self {
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let failed_stage = Arc::new(AtomicUsize::new(0));
+        let Some(last_sock) = peer_streams.last() else {
+            return Self {
+                shutting_down,
+                failed_stage,
+            };
+        };
+        for (idx, sock) in peer_streams[..peer_streams.len().saturating_sub(1)]
+            .iter()
+            .enumerate()
+        {
+            let stage_id = idx + 1;
+            let (Ok(mut watch_sock), Ok(last_wake)) = (sock.try_clone(), last_sock.try_clone())
+            else {
+                warn!(
+                    stage = stage_id,
+                    "failed cloning PP sockets for disconnect watcher"
+                );
+                continue;
+            };
+            let _ = watch_sock.set_read_timeout(None);
+            let sd = Arc::clone(&shutting_down);
+            let failed = Arc::clone(&failed_stage);
+            let _ = std::thread::Builder::new()
+                .name(format!("onecat-pp0-watch-s{stage_id}"))
+                .spawn(move || {
+                    let mut buf = [0u8; 1];
+                    loop {
+                        match watch_sock.read(&mut buf) {
+                            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Ok(n) if n > 0 => {
+                                if sd.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                warn!(
+                                    stage = stage_id,
+                                    bytes = n,
+                                    "unexpected byte on intermediate PP control socket"
+                                );
+                            }
+                            res => {
+                                if !sd.load(Ordering::Acquire) {
+                                    let _ = failed.compare_exchange(
+                                        0,
+                                        stage_id,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    );
+                                    error!(
+                                        stage = stage_id,
+                                        result = ?res,
+                                        "intermediate PP stage disconnected unexpectedly; waking coordinator"
+                                    );
+                                    let _ = last_wake.shutdown(Shutdown::Both);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+        }
+        Self {
+            shutting_down,
+            failed_stage,
+        }
+    }
+
+    #[inline]
+    pub(super) fn failed_stage(&self) -> Option<usize> {
+        match self.failed_stage.load(Ordering::Acquire) {
+            0 => None,
+            stage => Some(stage),
+        }
+    }
+
+    #[inline]
+    pub(super) fn stop(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+}
+
 pub(crate) struct PpCoordinator {
     pub(super) stage0_pool: LocalPpStagePool,
     pub(super) peer_streams: Vec<TcpStream>, // ordered [stage 1, stage 2, ..., stage pp_size - 1]
+    pub(super) peer_watcher: PeerDisconnectWatcher,
     pub(super) pp_size: usize,
     pub(super) dcp_size: usize,
     pub(super) vocab_size: usize,
@@ -367,10 +463,12 @@ impl PpCoordinator {
         };
 
         let stage0_has_vision_tower = stage0_pool.has_vision_tower;
+        let peer_watcher = PeerDisconnectWatcher::start(&peer_streams);
         Ok((
             Self {
                 stage0_pool,
                 peer_streams,
+                peer_watcher,
                 pp_size,
                 dcp_size,
                 vocab_size: model_cfg.vocab_size,
@@ -415,6 +513,27 @@ impl PpCoordinator {
     #[inline]
     pub(crate) fn vocab_size(&self) -> usize {
         self.vocab_size
+    }
+
+    #[inline]
+    pub(crate) fn failed_peer_stage(&self) -> Option<usize> {
+        self.peer_watcher.failed_stage()
+    }
+
+    pub(super) fn read_last_stage_frame(&mut self, ctx: &str) -> Result<(u8, Vec<u8>)> {
+        let last_sock = self
+            .peer_streams
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
+        match read_frame(last_sock) {
+            Ok(frame) => Ok(frame),
+            Err(e) => {
+                if let Some(dead_stage) = self.peer_watcher.failed_stage() {
+                    bail!("PP stage {dead_stage} disconnected unexpectedly while {ctx}: {e}");
+                }
+                Err(e).with_context(|| ctx.to_string())
+            }
+        }
     }
 
     /// Reads the pending DSpark-5 initial draft tokens generated for `slot` at the end of prefill
@@ -522,12 +641,8 @@ impl PpCoordinator {
             }
         }
         let _ = self.stage0_pool.collect_local_step()?;
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
         let (tag, reply) =
-            read_frame(last_sock).context("failed reading TAG_TOKENS from final PP stage")?;
+            self.read_last_stage_frame("reading TAG_TOKENS from final PP stage")?;
         if tag != TAG_TOKENS {
             bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
         }
@@ -535,14 +650,25 @@ impl PpCoordinator {
     }
 
     pub(crate) fn shutdown(&mut self) {
+        self.shutdown_with_status(false);
+    }
+
+    pub(crate) fn shutdown_with_status(&mut self, abnormal: bool) {
         if self.shutdown_sent {
             return;
         }
         self.shutdown_sent = true;
-        if !self.in_flight.is_empty() {
-            let _ = self.drain_in_flight();
+        let unhealthy = abnormal || self.peer_watcher.failed_stage().is_some();
+        self.peer_watcher.stop();
+        if !unhealthy {
+            if !self.in_flight.is_empty() {
+                let _ = self.drain_in_flight();
+            }
+            let _ = self.drain_in_flight_prefill();
+        } else {
+            self.stage0_pool
+                .abort_ib_recv("PP Stage 0 coordinator aborting");
         }
-        let _ = self.drain_in_flight_prefill();
         if self.dspark_rounds > 0 {
             let avg = self.dspark_accepted_tokens as f64 / self.dspark_rounds as f64;
             info!(
@@ -553,8 +679,16 @@ impl PpCoordinator {
             );
         }
         for sock in &mut self.peer_streams {
+            if unhealthy {
+                let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+            }
             let _ = write_frame(sock, TAG_SHUTDOWN, &[]);
+            let _ = sock.shutdown(Shutdown::Both);
         }
+        // Bound Stage 0 teardown so an in-flight `ncclSend` to a dead Stage 1 can never
+        // hold GPUs 0..3 and the HTTP server port as a permanent zombie.
+        let timeout_secs = if unhealthy { 5 } else { 10 };
+        let _wd = super::arm_teardown_watchdog(0, timeout_secs, i32::from(unhealthy));
         self.stage0_pool.shutdown();
     }
 }

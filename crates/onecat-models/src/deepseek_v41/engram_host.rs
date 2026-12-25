@@ -24,8 +24,8 @@ use super::types::{
     DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID,
 };
 
-const DSV41_ENGRAM_PINNED_TOKENS: usize = 4096;
-const DSV41_ENGRAM_PINNED_SLOTS: usize = 6;
+const DSV41_ENGRAM_PINNED_TOKENS: usize = 8192;
+const DSV41_ENGRAM_PINNED_SLOTS: usize = 24;
 const DSV41_ENGRAM_DMA_SLOTS: usize = 4;
 
 pub(super) struct EngramDmaRing {

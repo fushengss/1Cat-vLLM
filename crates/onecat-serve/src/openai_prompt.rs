@@ -2,16 +2,18 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Shared OpenAI Chat Completions & `/tokenize` prompt preparation and encoding.
 
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use onecat_engine::{FinishReason, VisionImageInput};
+use onecat_engine::{FinishReason, OnecatEngine, VisionImageInput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
 
 use crate::ServeState;
 use crate::chat_template::{
@@ -38,6 +40,84 @@ pub(crate) const KV_CAPACITY_ERR_MSG: &str =
 pub(crate) const INTERNAL_ERR_TYPE: &str = "server_error";
 pub(crate) const INTERNAL_ERR_MSG: &str =
     "request could not complete due to an internal disaggregated inference error";
+
+/// Maximum concurrent CPU-heavy prompt preparation / BPE tokenization tasks dispatched onto
+/// Tokio's blocking thread pool so `tokio-rt-worker` I/O & SSE flush threads never starve.
+const PROMPT_CPU_MAX_CONCURRENCY: usize = 32;
+/// Byte threshold above which raw text BPE encoding hops onto `spawn_blocking` (`< 2 KiB`
+/// micro-prompts run inline to avoid ~5 us cross-thread scheduling overhead).
+const INLINE_ENCODE_MAX_BYTES: usize = 2048;
+
+static PROMPT_CPU_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+#[inline]
+fn prompt_cpu_semaphore() -> Arc<Semaphore> {
+    Arc::clone(
+        PROMPT_CPU_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(PROMPT_CPU_MAX_CONCURRENCY))),
+    )
+}
+
+pub(crate) async fn run_prompt_cpu_blocking<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    let _permit = prompt_cpu_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| "prompt preparation semaphore closed".to_string())?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("prompt preparation blocking task failed: {e}"))?
+}
+
+/// Encodes a text prompt via BPE, offloading large prompts (`>= 2 KiB`) onto `spawn_blocking`
+/// so multi-hundred-K-token tokenization never stalls `tokio-rt-worker` threads.
+pub(crate) async fn encode_text_prompt_async(
+    engine: &Arc<OnecatEngine>,
+    span: &ActiveRequestSpan,
+    text: &str,
+) -> Result<Vec<i32>, String> {
+    if text.len() < INLINE_ENCODE_MAX_BYTES {
+        let t_tok = Instant::now();
+        let toks = engine.encode(text).map_err(|e| e.to_string())?;
+        span.record_tokenize(t_tok.elapsed());
+        return Ok(toks);
+    }
+    let eng = Arc::clone(engine);
+    let owned = text.to_owned();
+    let (toks, elapsed) = run_prompt_cpu_blocking(move || {
+        let t_tok = Instant::now();
+        let toks = eng.encode(&owned).map_err(|e| e.to_string())?;
+        Ok((toks, t_tok.elapsed()))
+    })
+    .await?;
+    span.record_tokenize(elapsed);
+    Ok(toks)
+}
+
+fn should_offload_chat_input(input: &ChatPromptInput) -> bool {
+    if input.messages.len() > 4
+        || input.tools.as_ref().is_some_and(|t| !t.is_empty())
+        || input.response_format.is_some()
+    {
+        return true;
+    }
+    let mut approx_bytes = 0usize;
+    for m in &input.messages {
+        approx_bytes = approx_bytes.saturating_add(match m.content.as_ref() {
+            Some(Value::String(s)) => s.len(),
+            Some(Value::Array(arr)) => arr.len() * 256,
+            _ => 0,
+        });
+        approx_bytes =
+            approx_bytes.saturating_add(m.reasoning_content.as_ref().map_or(0, String::len));
+        if approx_bytes >= INLINE_ENCODE_MAX_BYTES {
+            return true;
+        }
+    }
+    false
+}
 
 /// Maps terminal error `FinishReason` variants to `(HTTP status, error.type, error.message)`.
 pub(crate) fn finish_reason_error_spec(
@@ -394,12 +474,7 @@ pub(super) async fn encode_chat_prompt(
             mrope_position_delta: p.mrope_position_delta,
         })
     } else {
-        let t_tok = Instant::now();
-        let prompt_tokens = state
-            .engine
-            .encode(&rendered.text)
-            .map_err(|e| e.to_string())?;
-        span.record_tokenize(t_tok.elapsed());
+        let prompt_tokens = encode_text_prompt_async(&state.engine, span, &rendered.text).await?;
         Ok(EncodedChatPrompt {
             prompt_tokens,
             vision_images: Vec::new(),
@@ -407,6 +482,65 @@ pub(super) async fn encode_chat_prompt(
             mrope_position_delta: 0,
         })
     }
+}
+
+/// Fuses chat template rendering, grammar compilation, and non-media BPE tokenization off the
+/// async `tokio-rt-worker` pool for multi-turn, tool-enabled, or `>= 2 KiB` prompts.
+pub(super) async fn prepare_and_encode_chat_prompt_async(
+    state: &ServeState,
+    span: &ActiveRequestSpan,
+    input: ChatPromptInput,
+) -> Result<(PreparedChatPrompt, EncodedChatPrompt), String> {
+    if !should_offload_chat_input(&input) {
+        let prepared = prepare_chat_prompt(&state.chat_renderer, state.parser_family, input)?;
+        let encoded = encode_chat_prompt(
+            state,
+            span,
+            &prepared.tmpl_msgs,
+            &prepared.rendered,
+            prepared.request_bounds,
+        )
+        .await?;
+        return Ok((prepared, encoded));
+    }
+    let renderer = Arc::clone(&state.chat_renderer);
+    let engine = Arc::clone(&state.engine);
+    let parser_family = state.parser_family;
+    let (prepared, pre_encoded): (PreparedChatPrompt, Option<(Vec<i32>, Duration)>) =
+        run_prompt_cpu_blocking(move || {
+            let prepared = prepare_chat_prompt(&renderer, parser_family, input)?;
+            if vision_input::has_media(&prepared.tmpl_msgs) {
+                Ok((prepared, None))
+            } else {
+                let t_tok = Instant::now();
+                let toks = engine
+                    .encode(&prepared.rendered.text)
+                    .map_err(|e| e.to_string())?;
+                Ok((prepared, Some((toks, t_tok.elapsed()))))
+            }
+        })
+        .await?;
+    if let Some((prompt_tokens, elapsed)) = pre_encoded {
+        span.record_tokenize(elapsed);
+        return Ok((
+            prepared,
+            EncodedChatPrompt {
+                prompt_tokens,
+                vision_images: Vec::new(),
+                mrope_positions: None,
+                mrope_position_delta: 0,
+            },
+        ));
+    }
+    let encoded = encode_chat_prompt(
+        state,
+        span,
+        &prepared.tmpl_msgs,
+        &prepared.rendered,
+        prepared.request_bounds,
+    )
+    .await?;
+    Ok((prepared, encoded))
 }
 
 pub async fn tokenize_handler(
@@ -417,52 +551,31 @@ pub async fn tokenize_handler(
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::Tokenize);
     let tokens = match (req.prompt, req.messages) {
-        (Some(p), None) => {
-            let t_tok = Instant::now();
-            match state.engine.encode(&p) {
-                Ok(t) => {
-                    span.record_tokenize(t_tok.elapsed());
-                    t
-                }
-                Err(e) => return bad_request(guard, e.to_string()),
-            }
-        }
+        (Some(p), None) => match encode_text_prompt_async(&state.engine, &span, &p).await {
+            Ok(t) => t,
+            Err(err) => return bad_request(guard, err),
+        },
         (None, Some(msgs)) => {
-            let prepared = match prepare_chat_prompt(
-                &state.chat_renderer,
-                state.parser_family,
-                ChatPromptInput {
-                    messages: msgs,
-                    tools: req.tools,
-                    tool_choice: req.tool_choice,
-                    parallel_tool_calls: req.parallel_tool_calls,
-                    response_format: req.response_format,
-                    enable_thinking: req.enable_thinking,
-                    reasoning_effort: req.reasoning_effort.clone(),
-                    chat_template_kwargs: merge_chat_template_kwargs(
-                        state.ops.config.default_chat_template_kwargs.as_ref(),
-                        req.chat_template_kwargs,
-                        req.enable_thinking.is_some(),
-                        req.reasoning_effort.is_some(),
-                    ),
-                    add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
-                    min_pixels: req.min_pixels,
-                    max_pixels: req.max_pixels,
-                },
-            ) {
-                Ok(p) => p,
-                Err(err) => return bad_request(guard, err),
+            let input = ChatPromptInput {
+                messages: msgs,
+                tools: req.tools,
+                tool_choice: req.tool_choice,
+                parallel_tool_calls: req.parallel_tool_calls,
+                response_format: req.response_format,
+                enable_thinking: req.enable_thinking,
+                reasoning_effort: req.reasoning_effort.clone(),
+                chat_template_kwargs: merge_chat_template_kwargs(
+                    state.ops.config.default_chat_template_kwargs.as_ref(),
+                    req.chat_template_kwargs,
+                    req.enable_thinking.is_some(),
+                    req.reasoning_effort.is_some(),
+                ),
+                add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
+                min_pixels: req.min_pixels,
+                max_pixels: req.max_pixels,
             };
-            match encode_chat_prompt(
-                &state,
-                &span,
-                &prepared.tmpl_msgs,
-                &prepared.rendered,
-                prepared.request_bounds,
-            )
-            .await
-            {
-                Ok(e) => e.prompt_tokens,
+            match prepare_and_encode_chat_prompt_async(&state, &span, input).await {
+                Ok((_, encoded)) => encoded.prompt_tokens,
                 Err(err) => return bad_request(guard, err),
             }
         }
@@ -470,12 +583,32 @@ pub async fn tokenize_handler(
     };
     span.record_tokens(tokens.len(), 0);
 
-    let token_strs = req.return_token_strs.unwrap_or(false).then(|| {
-        tokens
-            .iter()
-            .map(|&id| state.engine.decode(&[id]).unwrap_or_default())
-            .collect()
-    });
+    let token_strs = if req.return_token_strs.unwrap_or(false) {
+        if tokens.len() < 512 {
+            Some(
+                tokens
+                    .iter()
+                    .map(|&id| state.engine.decode(&[id]).unwrap_or_default())
+                    .collect(),
+            )
+        } else {
+            let eng = Arc::clone(&state.engine);
+            let ids = tokens.clone();
+            match run_prompt_cpu_blocking(move || {
+                Ok(ids
+                    .iter()
+                    .map(|&id| eng.decode(&[id]).unwrap_or_default())
+                    .collect())
+            })
+            .await
+            {
+                Ok(strs) => Some(strs),
+                Err(err) => return bad_request(guard, err),
+            }
+        }
+    } else {
+        None
+    };
 
     let resp = TokenizeResponse {
         count: tokens.len(),

@@ -17,9 +17,11 @@ use uuid::Uuid;
 #[path = "openai_prompt.rs"]
 pub(crate) mod openai_prompt;
 
+#[cfg(test)]
+use self::openai_prompt::prepare_chat_prompt;
 use self::openai_prompt::{
-    ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_chat_prompt,
-    openai_finish_reason_error, prepare_chat_prompt, validate_kv_capacity,
+    ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_text_prompt_async,
+    openai_finish_reason_error, prepare_and_encode_chat_prompt_async, validate_kv_capacity,
 };
 use crate::ServeState;
 use crate::grammar::resolve_active_mask_constraint;
@@ -90,9 +92,9 @@ pub async fn chat_completions_handler(
         req.thinking_token_budget,
         req.thinking.as_ref(),
     );
-    let prepared = match prepare_chat_prompt(
-        &state.chat_renderer,
-        state.parser_family,
+    let (prepared, encoded) = match prepare_and_encode_chat_prompt_async(
+        &state,
+        &span,
         ChatPromptInput {
             messages: req.messages,
             tools: req.tools,
@@ -111,13 +113,15 @@ pub async fn chat_completions_handler(
             min_pixels: req.min_pixels,
             max_pixels: req.max_pixels,
         },
-    ) {
-        Ok(p) => p,
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => return bad_request(guard, err),
     };
     let PreparedChatPrompt {
-        tmpl_msgs,
-        rendered,
+        tmpl_msgs: _,
+        rendered: _,
         constraint,
         tool_constraint,
         tools,
@@ -127,7 +131,7 @@ pub async fn chat_completions_handler(
         parse_tools,
         parse_reasoning,
         implicit_thinking,
-        request_bounds,
+        request_bounds: _,
     } = prepared;
     let tools_slice = tools.as_deref();
 
@@ -136,10 +140,7 @@ pub async fn chat_completions_handler(
         vision_images,
         mrope_positions,
         mrope_position_delta,
-    } = match encode_chat_prompt(&state, &span, &tmpl_msgs, &rendered, request_bounds).await {
-        Ok(e) => e,
-        Err(err) => return bad_request(guard, err),
-    };
+    } = encoded;
 
     let prompt_len = prompt_tokens.len();
     span.record_tokens(prompt_len, 0);
@@ -487,13 +488,10 @@ pub async fn completions_handler(
     for (p_idx, item) in raw_prompts.into_iter().enumerate() {
         let (toks, echo_text) = match item {
             crate::openai_types::ResolvedPrompt::Text(prompt_text) => {
-                let t_tok = Instant::now();
-                let toks = match state.engine.encode(&prompt_text) {
-                    Ok(t) => {
-                        span.record_tokenize(t_tok.elapsed());
-                        t
-                    }
-                    Err(e) => return bad_request(guard, e.to_string()),
+                let toks = match encode_text_prompt_async(&state.engine, &span, &prompt_text).await
+                {
+                    Ok(t) => t,
+                    Err(err) => return bad_request(guard, err),
                 };
                 (toks, echo.then_some(prompt_text))
             }

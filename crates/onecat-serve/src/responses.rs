@@ -473,13 +473,15 @@ pub async fn responses_handler(
                 Err(e) => return responses_bad_request(guard, e.to_string()),
             }
         } else {
-            let t_tok = Instant::now();
-            match state.engine.encode(&rendered.text) {
-                Ok(toks) => {
-                    span.record_tokenize(t_tok.elapsed());
-                    (toks, Vec::new(), None, 0)
-                }
-                Err(e) => return responses_bad_request(guard, e.to_string()),
+            match crate::openai::openai_prompt::encode_text_prompt_async(
+                &state.engine,
+                &span,
+                &rendered.text,
+            )
+            .await
+            {
+                Ok(toks) => (toks, Vec::new(), None, 0),
+                Err(err) => return responses_bad_request(guard, err),
             }
         };
     let prompt_len = prompt_tokens.len();

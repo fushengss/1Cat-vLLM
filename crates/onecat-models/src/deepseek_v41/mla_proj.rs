@@ -55,7 +55,13 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
 
         // Wave-10c TP8-sharded / Wave-10b Single-Kernel 2-Stage QKV Chain (`M <= 8`):
-        if (1..=8).contains(&num_tokens)
+        // Only enable the 224-CTA in-kernel grid-barrier QKV chain when `pp_size == 1`;
+        // under `pp_size > 1`, Rank 0's concurrent high-priority IB NCCL `pp_recv_stream` /
+        // `pp_send_stream` CTAs occupy >= 6-16 SMs on V100 (240 max resident CTAs - 224 = 16 CTAs
+        // = only 5 SMs headroom), which can starve the 224-CTA grid barrier into a deadlock,
+        // whereas `dense_linear_ex` + `dense_linear_ex_rmsnorm` below is 100% grid-barrier-free.
+        if self.pp_size == 1
+            && (1..=8).contains(&num_tokens)
             && self.q_lora_rank == 1280
             && let (
                 Some((wqa_c, wqa_s, bn, bk, 1280, 5120)),
@@ -611,7 +617,10 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<bool> {
-        if self.local_o_groups > 1 || num_tokens <= 0 || num_tokens > 8 {
+        // Only enable the 160-CTA in-kernel grid-barrier `wo_a -> wo_b` chain when `pp_size == 1`;
+        // under `pp_size > 1`, Rank 0's concurrent high-priority PP IB NCCL streams can starve
+        // non-cooperative grid barriers on V100 (matching `run_mla_qkv_proj`).
+        if self.pp_size != 1 || self.local_o_groups > 1 || num_tokens <= 0 || num_tokens > 8 {
             return Ok(false);
         }
         let (Some((c1, s1, bn1, bk1, n1, k1)), Some((c2, s2, bn2, bk2, n2, k2))) =

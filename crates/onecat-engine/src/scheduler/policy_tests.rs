@@ -590,3 +590,34 @@ fn scheduler_telemetry_tracks_phase_shares_itl_and_preemptions() {
     assert!(snap.itl_p50_ms >= 0.0 && snap.itl_max_ms >= snap.itl_p50_ms);
     let _ = make_req(99, vec![1; 4], 1);
 }
+
+#[test]
+fn pp_mixed_long_context_caps_prefill_chunk_to_2048_and_yields_after_single_slow_chunk() {
+    let t0 = Instant::now();
+    let mut c = StepBudgetController::default();
+    c.set_pp_stages(4);
+
+    let short_running = vec![make_seq(1, 1024, 1024, t0), make_seq(2, 65_536, 32_768, t0)];
+    assert_eq!(
+        c.prefill_budget_for_running(4096, true, &short_running),
+        4096
+    );
+
+    // Pure prefill (`mixed == false`) keeps full 4096 chunk even at 500K context.
+    let long_pure = vec![make_seq(3, 520_000, 500_000, t0)];
+    assert_eq!(c.prefill_budget_for_running(4096, false, &long_pure), 4096);
+
+    // Mixed prefill+decode (`mixed == true`) at >= 128K context caps chunk to 2048 tokens.
+    let long_mixed = vec![
+        make_seq(1, 1024, 1024, t0),
+        make_seq(3, 520_000, 500_000, t0),
+    ];
+    assert_eq!(c.prefill_budget_for_running(4096, true, &long_mixed), 2048);
+
+    // A single ultra-long-context chunk taking >= 2500ms yields immediately to active decoders
+    // instead of forcing a second 2.5s+ chunk back-to-back.
+    assert!(!c.decode_due(&long_mixed, 4096, t0));
+    let t_slow = t0 + Duration::from_millis(2600);
+    c.after_prefill(true, false, 1, t_slow);
+    assert!(c.decode_due(&long_mixed, 4096, t_slow));
+}

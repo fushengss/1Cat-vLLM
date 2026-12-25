@@ -18,17 +18,36 @@ pub use crate::blocks::step_io_ring::{
 
 fn alloc_pinned_bank(cfg: &StepStagingConfig, d: [usize; 4]) -> Result<[PinnedBuf<i32>; 8]> {
     let [toks, mb, mpad, mbt] = d;
+    let cap = toks.max(mpad);
     let pin = |on: bool, n: usize, v: i32| PinnedBuf::filled(if on { n } else { 0 }, v);
     Ok([
-        PinnedBuf::filled(mpad, 0)?,
-        PinnedBuf::filled(mpad, 0)?,
-        pin(cfg.has_slot_mapping, mpad, 0)?,
+        PinnedBuf::filled(cap, 0)?,
+        PinnedBuf::filled(cap, 0)?,
+        pin(cfg.has_slot_mapping, cap, 0)?,
         PinnedBuf::filled(mb, 1)?,
         PinnedBuf::filled(mb + 1, 0)?,
         pin(cfg.has_state_slots, mb, cfg.dummy_state_slot)?,
-        pin(cfg.has_token_to_seq, toks.max(mpad), 0)?,
+        pin(cfg.has_token_to_seq, cap, 0)?,
         PinnedBuf::filled(mb * mbt, -1)?,
     ])
+}
+
+fn copy_via_pinned_i32(
+    dst: &DeviceBuffer,
+    pbuf: &mut PinnedBuf<i32>,
+    src: &[i32],
+    stream: OnecatStream,
+) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if src.len() <= pbuf.len() {
+        pbuf[..src.len()].copy_from_slice(src);
+        dst.copy_from_host_slice(&pbuf[..src.len()], stream)?;
+    } else {
+        dst.copy_from_host_slice(src, stream)?;
+    }
+    Ok(())
 }
 
 /// Configuration for allocating `StepDeviceStaging` fixed device & pinned host staging buffers.
@@ -64,7 +83,7 @@ pub struct StepDeviceStaging {
     pub d_mrope_positions: Option<DeviceBuffer>,
     /// True only during multimodal prefill steps with uploaded 3D M-RoPE `[T, H, W]` coordinates.
     pub has_active_mrope: bool,
-    h_mrope_positions: Vec<i32>,
+    h_mrope_positions: [PinnedBuf<i32>; 2],
     /// Optional VisionBridge attached on models whose runner delegates vision staging here.
     pub vision_bridge: Option<Box<VisionBridge>>,
     pub(super) pending_vision_inputs: Vec<VisionStepInput>,
@@ -146,7 +165,10 @@ impl StepDeviceStaging {
             d_token_to_seq: opt(cfg.has_token_to_seq, max_step_tokens * 4)?,
             d_mrope_positions: Some(sess.alloc_zeroed(3 * max_step_tokens * 4, stream)?),
             has_active_mrope: false,
-            h_mrope_positions: Vec::new(),
+            h_mrope_positions: [
+                PinnedBuf::filled(3 * max_step_tokens, 0)?,
+                PinnedBuf::filled(3 * max_step_tokens, 0)?,
+            ],
             vision_bridge: None,
             pending_vision_inputs: Vec::new(),
             active_buf: 0,
@@ -316,19 +338,37 @@ impl StepDeviceStaging {
         } else {
             &input.slot_mapping
         };
-        let direct = [
-            (&self.d_token_ids, input.token_ids.as_slice()),
-            (&self.d_positions, input.positions.as_slice()),
-            (&self.d_slot_mapping, slots),
-            (&self.d_block_table, input.block_table.as_slice()),
-            (&self.d_seq_lens, input.seq_lens.as_slice()),
-            (&self.d_query_start_loc, input.query_start_loc.as_slice()),
-        ];
-        for (dst, src) in direct {
-            if !src.is_empty() {
-                dst.copy_from_host_slice(src, stream)?;
-            }
-        }
+        copy_via_pinned_i32(
+            &self.d_token_ids,
+            &mut self.h_pad_tokens,
+            &input.token_ids,
+            stream,
+        )?;
+        copy_via_pinned_i32(
+            &self.d_positions,
+            &mut self.h_pad_positions,
+            &input.positions,
+            stream,
+        )?;
+        copy_via_pinned_i32(&self.d_slot_mapping, &mut self.h_pad_slots, slots, stream)?;
+        copy_via_pinned_i32(
+            &self.d_block_table,
+            &mut self.h_pad_block_table,
+            &input.block_table,
+            stream,
+        )?;
+        copy_via_pinned_i32(
+            &self.d_seq_lens,
+            &mut self.h_pad_seq_lens,
+            &input.seq_lens,
+            stream,
+        )?;
+        copy_via_pinned_i32(
+            &self.d_query_start_loc,
+            &mut self.h_pad_q_start,
+            &input.query_start_loc,
+            stream,
+        )?;
         if !self.d_token_to_seq.is_empty() {
             let (n, qsl) = (input.num_tokens as usize, &input.query_start_loc);
             for s in 0..(input.num_seqs as usize) {
@@ -345,6 +385,7 @@ impl StepDeviceStaging {
             self.d_state_slots
                 .copy_from_host_slice(&self.h_pad_state_slots[..n], stream)?;
         }
+        let bank_idx = self.active_buf & 1;
         self.has_active_mrope = false;
         if let Some(ref pos3d) = input.mrope_positions
             && !pos3d.is_empty()
@@ -356,15 +397,23 @@ impl StepDeviceStaging {
                     self.max_step_tokens
                 );
             }
-            self.h_mrope_positions.clear();
-            self.h_mrope_positions.reserve(pos3d.len() * 3);
-            for &[t, h, w] in pos3d {
-                self.h_mrope_positions.extend_from_slice(&[t, h, w]);
+            let flat_len = pos3d.len() * 3;
+            let hm = &mut self.h_mrope_positions[bank_idx];
+            for (i, &[t, h, w]) in pos3d.iter().enumerate() {
+                let base = i * 3;
+                hm[base] = t;
+                hm[base + 1] = h;
+                hm[base + 2] = w;
             }
             if let Some(ref d_mrope) = self.d_mrope_positions {
-                d_mrope.copy_from_host_slice(&self.h_mrope_positions, stream)?;
+                d_mrope.copy_from_host_slice(&hm[..flat_len], stream)?;
                 self.has_active_mrope = true;
             }
+        }
+        if let Some(ev_slot) = self.slot_dma_done[bank_idx].as_ref() {
+            onecat_ops::mem::event_record(ev_slot, stream)?;
+            self.slot_dma_inflight[bank_idx] = true;
+            self.swap_pinned_bank();
         }
         Ok(())
     }

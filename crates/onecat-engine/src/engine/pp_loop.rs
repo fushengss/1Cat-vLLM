@@ -27,8 +27,9 @@ pub(super) fn pp_coordinator_loop(
     graph_max_kv_len: i32,
     mtp_steps: usize,
 ) {
-    let _exit_guard = super::single_node_control::CoordinatorExitGuard::new(&shared);
+    let exit_guard = super::single_node_control::CoordinatorExitGuard::new(&shared);
     let vocab_size = pp_coord.vocab_size();
+    let mut fatal_exit = false;
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
     let mut last_prefill_tps = 0.0f64;
@@ -40,6 +41,14 @@ pub(super) fn pp_coordinator_loop(
     let mut last_pd_sweep = Instant::now();
 
     loop {
+        if let Some(dead_stage) = pp_coord.failed_peer_stage() {
+            error!(
+                stage = dead_stage,
+                "intermediate PP stage disconnected; aborting Stage 0 coordinator"
+            );
+            fatal_exit = true;
+            break;
+        }
         while let Some(cmd) = take_control_cmd(&shared) {
             handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
         }
@@ -111,6 +120,7 @@ pub(super) fn pp_coordinator_loop(
 
         let ScheduledWork::Standard(mut scheduled) = work else {
             error!("MTP round scheduled unexpectedly on PP coordinator");
+            fatal_exit = true;
             break;
         };
         // Release any slots freed by client cancellations or preemptions before dispatching the step
@@ -340,6 +350,7 @@ pub(super) fn pp_coordinator_loop(
             Ok(res) => res,
             Err(e) => {
                 error!(error = %e, "PP multi-node step failed");
+                fatal_exit = true;
                 break;
             }
         };
@@ -444,9 +455,27 @@ pub(super) fn pp_coordinator_loop(
         );
     }
 
+    // Immediately flip `is_alive() == false`, reject new submissions, and abort active
+    // requests BEFORE bounded PP stage teardown (matching `single_node.rs`).
+    exit_guard.mark_exited_and_drain();
     let aborted = scheduler.abort_all_requests();
     if aborted > 0 {
         error!(aborted, "aborted in-flight PP requests on coordinator exit");
     }
-    pp_coord.shutdown();
+    if aborted > 0 || fatal_exit {
+        update_stats(
+            &shared,
+            &scheduler,
+            total_prompt_tokens,
+            total_completion_tokens,
+            last_prefill_tps,
+            last_decode_tps,
+            mtp_steps,
+            mtp_rounds,
+            mtp_accepted_tokens,
+            &spec_telemetry,
+            false,
+        );
+    }
+    pp_coord.shutdown_with_status(fatal_exit);
 }
